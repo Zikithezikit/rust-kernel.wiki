@@ -165,7 +165,7 @@ rust-kernel/
 │   │   ├── drivers/      # Hardware drivers
 │   │   └── tests/        # Kernel tests
 │   └── x86_64/boot/      # Assembly boot code
-└── targets/x86_64/     # Target configuration
+└── targets/x86_64/       # Target configuration
 ```
 
 ### Module Responsibilities
@@ -350,24 +350,7 @@ qemu-system-x86_64 -cdrom dist/x86_64/kernel.iso -serial stdio
 ### Code Style
 
 - **Naming**: `snake_case` for functions, `PascalCase` for types
-- **Documentation**: Use `///` doc comments for public APIs
-- **Error handling**: Always use `Result<T, KernelError>`
-- **Unsafe code**: Document all unsafe blocks with `// SAFETY:`
-- **Imports**: Group imports by source (std, external, local)
-
-### Security
-
-- **Validate all inputs** - Never trust external data
-- **Check bounds** - Prevent buffer overflows
-- **Use safe abstractions** - Prefer safe Rust over unsafe
-- **Audit dependencies** - Keep dependency tree minimal
-
-### Performance
-
-- **Avoid allocations** in hot paths
-- **Use appropriate data structures** - Consider memory usage
-- **Minimize context switches** - Optimize scheduling
-- **Cache-friendly design** - Consider memory access patterns
+- **Error handling**: Always use `Result<T, KernelError>` for high level kernel calls. (= is called in/near `main.rs`)
 
 ---
 
@@ -402,7 +385,7 @@ qemu-system-x86_64 -cdrom dist/x86_64/kernel.iso -serial stdio
 1. **Check serial output** - Most errors print to serial
 2. **Review error logs** - Look for specific error messages
 3. **Check documentation** - This guide and code comments
-4. **Ask questions** - Reach out to maintainers
+4. **Ask questions** - Reach out to me
 
 ---
 
@@ -414,5 +397,3 @@ Now that you're familiar with the project structure and development workflow, yo
 2. **Read the code** - Understand how existing modules work
 3. **Run the tests** - Verify everything works as expected
 4. **Contribute** - Submit a pull request with your changes
-
-Happy hacking!
