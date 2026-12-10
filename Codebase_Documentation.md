@@ -1,896 +1,111 @@
-# Rust Kernel Codebase Documentation
+# How the kernel works
 
-This document provides comprehensive information about the current rust-kernel codebase structure, recent changes, and development guidelines for new contributors.
+This page follows the kernel from the moment GRUB hands over control to the first user process. File paths are relative to `src/`.
 
-## Table of Contents
-
-1. [Project Overview](#project-overview)
-2. [Current Status](#current-status)
-3. [Recent Refactoring](#recent-refactoring)
-4. [Code Structure](#code-structure)
-5. [Development Workflow](#development-workflow)
-6. [Key Concepts](#key-concepts)
-7. [Testing Guide](#testing-guide)
-8. [Feature Addition](#feature-addition)
-9. [API Usage](#api-usage)
-10. [Best Practices](#best-practices)
-11. [Known Issues](#known-issues)
-12. [Next Steps](#next-steps)
-
----
-
-## Project Overview
-
-This is a bare-metal x86_64 operating system kernel written in Rust. It's designed as an educational project that demonstrates modern kernel development practices while maintaining clarity over optimization.
-
-### Key Features
-
-- **Rust-based** - Leverages Rust's safety features where possible
-- **No_std environment** - No standard library, minimal dependencies
-- **Linux-inspired architecture** - Follows Linux design patterns
-- **Modular design** - Clear separation of concerns
-- **Comprehensive testing** - Built-in test framework
-- **Virtual File System** - Linux-like VFS layer
-- **Task management** - Process and thread management
-- **System calls** - Basic syscall interface
-
----
-
-## Current Status
-
-### Phase 2.4 Complete
-
-**Core Infrastructure:**
-- ✅ Context switching
-- ✅ Scheduler (round-robin)
-- ✅ Timer-based preemption
-- ✅ TSS (Task State Segment)
-- ✅ System calls (13 implemented)
-- ✅ VFS inode interface
-- ✅ Initramfs and Tmpfs filesystems
-- ✅ Task structures with state management
-- ✅ Linux-style ID allocator
-
-**Memory Management:**
-- ✅ Physical Memory Manager (PMM)
-- ✅ Heap allocator (bump allocator - can't free)
-- ✅ Virtual Memory Manager (stub - halts on page fault)
-
-**System Components:**
-- ✅ VGA text mode driver
-- ✅ Serial port driver
-- ✅ IDT (Interrupt Descriptor Table)
-- ✅ PIC (Programmable Interrupt Controller)
-- ✅ Keyboard driver
-- ✅ Timer driver
-
----
-
-## Recent Refactoring
-
-### Phase 1: Error Handling & Type Safety
-
-**Completed:**
-- Created `error.rs` with `KernelError` enum (60+ variants)
-- Created `KernelResult<T>` type alias
-- Updated init modules to use unified errors
-- Removed unwrap() calls in production code
-
-**Error Types Include:**
-- Memory errors (OutOfMemory, InvalidAddress, PageFault)
-- VFS errors (NotFound, PermissionDenied, Exists)
-- Task errors (TaskNotFound, InvalidTaskState)
-- System call errors (InvalidSyscall, InvalidArgument)
-- Initialization errors (InitFailed, DriverFailed)
-- Architecture errors (TssInitFailed, GdtInitFailed)
-
-### Phase 2: Global State Management
-
-**Completed:**
-- Created `kernel.rs` with central `Kernel` struct
-- Added getter methods for PMM, Scheduler, ID allocator, VFS
-- Global access via `kernel()` function
-- Improved state management across modules
-
-### Phase 5: Scheduler Fix (CRITICAL)
-
-**Completed:**
-- Fixed kernel to actually run instead of halting after init
-- Added `run()` method to scheduler
-- Kernel now waits for timer interrupts
-- Preemptive scheduling disabled due to context switch issues
-
----
-
-## Code Structure
-
-### High-Level Organization
+## Layout
 
 ```
-rust-kernel/
-├── src/implementation/
-│   ├── kernel/           # Main kernel modules
-│   │   ├── main.rs       # Entry point and initialization
-│   │   ├── error.rs      # Unified error handling
-│   │   ├── kernel.rs     # Global kernel state
-│   │   ├── panic.rs      # Custom panic handler
-│   │   ├── arch/         # Architecture-specific code
-│   │   │   └── x86/
-│   │   │       ├── interrupts.rs  # IDT, PIC, drivers
-│   │   │       └── tss.rs        # Task State Segment
-│   │   ├── memory/       # Memory management
-│   │   │   ├── pmm.rs        # Physical Memory Manager
-│   │   │   ├── vmm.rs        # Virtual Memory Manager (stub)
-│   │   │   └── allocator.rs   # Heap allocator
-│   │   ├── task/         # Process/thread management
-│   │   │   ├── task.rs       # Task structure and state
-│   │   │   ├── scheduler.rs  # Round-robin scheduler
-│   │   │   └── id_allocator.rs # PID allocation
-│   │   ├── vfs/          # Virtual File System
-│   │   │   ├── inode.rs      # VFS inode interface
-│   │   │   ├── file.rs       # File abstraction
-│   │   │   ├── mount.rs      # Mount namespace
-│   │   │   ├── dentry.rs     # Dentry cache
-│   │   │   ├── superblock.rs # Super block
-│   │   │   ├── initramfs.rs  # Embedded filesystem
-│   │   │   └── tmpfs.rs     # In-memory filesystem
-│   │   ├── drivers/      # Hardware drivers
-│   │   │   ├── vga.rs       # VGA text mode
-│   │   │   └── serial.rs    # Serial port
-│   │   └── tests/        # Kernel tests
-│   └── x86_64/boot/     # Assembly boot code
-└── targets/x86_64/     # Target configuration
+x86_64/boot/        NASM: header.asm (Multiboot2 header), main.asm (32-bit entry), main64.asm,
+                    switch.asm (context_switch), syscall.asm (int 0x80 entry and exit)
+kernel/             the Rust crate; main.rs is the crate root
+  arch/x86/           GDT and TSS, IDT and IRQ handlers, PtRegs, the drop to ring 3
+  drivers/            VGA text mode, COM1 serial, ATA PIO behind the BlockDevice trait
+  fs/vfs/             inodes, dentries, open files, superblocks, mounts; initramfs, tmpfs, block_dev
+  include/            KernelError and KernelResult, shared constants
+  ipc/syscall/        syscall table and the simpler syscalls, numbers and errno, int 0x80 wrappers
+  kernel/             Task, scheduler, context switch, exec, exit, wait4, PID allocator
+  kernel_instance.rs  the Kernel struct: mount namespace and the idle scheduler
+  memory/             boot-time memory setup and the PMM bitmap in BSS
+  mm/                 PMM, heap allocator, page tables, page fault handler
+  tests/              the in-kernel test suite
+../targets/x86_64/  linker script (kernel at 1 MiB) and the GRUB ISO tree
 ```
 
-### Key Files
+## Boot
 
-- **main.rs** - Kernel entry point, module initialization
-- **error.rs** - Unified error handling with `KernelError`
-- **kernel.rs** - Global kernel state management
-- **panic.rs** - Custom panic handler
-- **interrupts.rs** - IDT, PIC, interrupt handlers
-- **pmm.rs** - Physical Memory Manager
-- **vmm.rs** - Virtual Memory Manager (stub)
-- **task.rs** - Task structure and state
-- **scheduler.rs** - Round-robin scheduler
-- **inode.rs** - VFS inode interface
-- **file.rs** - File abstraction
-- **mount.rs** - Mount namespace
+GRUB loads the ELF at 1 MiB and jumps to `start` in `main.asm` in 32-bit protected mode, with the Multiboot2 magic in EAX and the info structure's address in EBX. `start` keeps EBX, checks the magic, CPUID and long mode support, builds the boot page tables and turns on PAE, long mode and paging. The boot page tables are one L4, one L3 and four L2 tables, mapping the first 4 GiB 1:1 with 2 MiB pages. It then loads a minimal GDT and far-jumps to `long_mode_start` in `main64.asm`, which clears the segment registers and calls `kernel_main(multiboot_info)` on a 16 KiB boot stack.
 
----
+`kernel_main` (`main.rs`) initializes in an order that matters:
 
-## Development Workflow
+1. Serial, so everything after it can log.
+2. Memory: the PMM from the Multiboot2 memory map, then the heap.
+3. ATA, which allocates. No disk is fine.
+4. `kernel_instance::init_kernel()`: the idle scheduler.
+5. Arch: TSS and GDT, PIC (IRQs at vectors 32 to 47), PIT at 100 Hz, IDT, then interrupts on.
+6. The VFS: initramfs as root, the disk linked at `/dev/hda`.
+7. `tests::run_tests()`.
+8. Preemption on, and the idle loop. From the next timer tick on, the scheduler switches tasks.
 
-### Build Commands
+Any init step that fails prints a message and halts.
 
-```bash
-# Build the kernel
-make build
+## Memory
 
-# Build and run tests in QEMU
-make run-tests
+Physical memory is managed by a bitmap PMM (`mm/pmm.rs`), one bit per 4 KiB page, with the bitmap preallocated in BSS (`memory/globals.rs`). At init it marks every page used, then frees the pages that the Multiboot2 memory map reports as available, except everything below 32 MiB: low memory, the kernel image and the heap. It covers at most 4 GiB. `PMM.allocate_page()` and `allocate_pages(n)` return physical addresses, and because of the identity map those are also usable pointers.
 
-# Build ISO only
-make iso
+The kernel heap (`mm/allocator.rs`) is the `#[global_allocator]`. Allocations up to 2 KiB come from a bump pointer between 16 and 32 MiB and are never freed. Bigger ones take whole pages from the PMM and give them back on drop.
 
-# Clean build artifacts
-make clean
-```
+Page tables (`mm/page_tables.rs`): every address space gets its own L4 and its own L3 under L4[0]. L3[0..3] are copied from the boot tables, so the kernel's 4 GiB identity map is the same everywhere. Because of that, user pages must be at 4 GiB or above: the 2 MiB pages below can't hold 4 KiB mappings. The tests put user code at 4 GiB, the exec test ELF loads at 8 GiB, and exec puts the user stack just below `USER_STACK_TOP` (`0x7000_0000_0000`). `copy_address_space` is what fork uses: it shares the kernel entries and copies every user page (no copy-on-write).
 
-### Development Cycle
+There is no demand paging. The page fault handler (`mm/vmm.rs`) prints the address, error code, rip and rsp, then halts, whether the fault came from the kernel or from user mode.
 
-1. **Make changes** - Edit Rust source files
-2. **Build** - Run `make build` to compile
-3. **Test** - Run `make run-tests` for comprehensive testing
-4. **Debug** - Use QEMU serial output for debugging
-5. **Iterate** - Fix issues and repeat
+## Tasks and scheduling
 
-### Docker Development Environment
+A `Task` (`kernel/task.rs`) has an ID, its parent's ID, a state (`New`, `Ready`, `Running`, `Blocked`, `Zombie`), an 8 KiB kernel stack, the saved rsp (`kernel_stack`), its CR3, a time slice and an exit code.
 
-```bash
-# Build Docker image (one-time)
-cd buildenv && docker build -t rust-kernel-env .
+`SCHEDULER` (`kernel/scheduler.rs`) is round robin. The running task is in `current`, the others wait in a `VecDeque` run queue, and `all_tasks` maps every ID to its task, zombies included until they are reaped. The timer IRQ calls `preemptive_tick()`, which counts down the current task's slice and, when it runs out, queues the task at the back and switches to the next one. A slice is 10 ticks, 100 ms.
 
-# Run container
-cd buildenv && docker run --rm -it -v $(pwd)/..:/root/env rust-kernel-env bash
+A switch goes through `switch_to_task(prev, next)` (`kernel/switch.rs`). It loads next's CR3 if it differs, sets TSS.rsp0 to next's kernel stack top so interrupts from user mode land on it, and calls `context_switch` in `switch.asm`. That pushes the callee-saved registers, stores rsp in prev's `Task`, loads next's rsp, pops and returns. A new task's stack is built to look like that (six zeros, then the entry address) so the first switch "returns" into its entry function.
 
-# Inside container
-cd /root/env
-make build
-```
+The PID allocator (`kernel/id_allocator.rs`) is a bitmap up to 32768. IDs start at 1, and freed ones are reused after the allocator wraps around.
 
----
+## Syscalls
 
-## Key Concepts
+User code issues `int 0x80` with the number in rax and arguments in rdi, rsi, rdx, r10, r8, r9 (the x86_64 `syscall` convention). `syscall_entry_asm` pushes a full `PtRegs` frame (`arch/x86/regs.rs`, field order matches the pushes), and `handle_syscall_rust` calls `handle_syscall_with_regs` (`ipc/syscall/handler.rs`). That indexes `SYSCALL_TABLE` and stores the result in the frame's rax; `syscall_exit_asm` pops the frame and `iretq`s back.
 
-### No_std Environment
+| Nr | Call | State |
+|----|------|-------|
+| 0 | exit | task becomes a zombie, then switches away for good |
+| 1 | write | echoes to VGA and serial; EBADF for fds other than 1 and 2 |
+| 2 | read | stub, returns 0 |
+| 3 | open | ENOSYS |
+| 4 | close | stub, returns 0 |
+| 5, 6 | getpid, getppid | real |
+| 7 | fork | copies the address space and the kernel stack from the syscall frame up |
+| 8 | execve | loads a static ELF64 from the VFS; argv and envp are ignored |
+| 9 | wait4 | waits for a zombie child and reaps it; options are ignored |
+| 20, 21 | getuid, getgid | always 0 |
+| 22, 23 | setuid, setgid | stubs |
 
-This kernel runs without the Rust standard library. Key implications:
+The numbers are this kernel's own, not Linux's (`ipc/syscall/numbers.rs` lists more that aren't implemented). Errno values match Linux, and handlers return them negated.
 
-- **No heap allocation** until memory manager is initialized
-- **No standard I/O** - use custom drivers (VGA, serial)
-- **No panic recovery** - implement custom panic handler
-- **Limited collections** - only core collections available
+fork's child gets a copy of the parent's kernel stack from the syscall frame up, with rax set to 0 in the copied frame. Under the frame it gets a `context_switch` frame whose return address is `syscall_exit_asm`, so the first switch to the child goes straight back to user mode.
 
-### Error Handling
+execve maps the ELF's `PT_LOAD` segments and a 64 KiB stack into the calling address space and rewrites the frame's rip and rsp, so the return from the syscall lands on the new entry point. It doesn't build a fresh address space or unmap the old program.
 
-All modules use unified error handling:
+exit marks the task a zombie and calls `reschedule()`; a zombie is never queued again. wait4 has no blocking yet. It checks the caller's children, and if none is a zombie it yields and checks again. When it finds one it writes the raw exit code to `*status` (not Linux's encoded status) and calls `remove_task`, which frees the PID.
 
-```rust
-use crate::error::{KernelError, KernelResult};
+## VFS
 
-fn some_operation() -> KernelResult<T> {
-    // Instead of custom errors:
-    // return Err(MyCustomError::Something);
-    
-    // Use KernelError:
-    Err(KernelError::NotFound)
-}
-```
+The VFS (`fs/vfs/`) follows Linux's objects. An inode is anything that implements the `Inode` trait (`inode.rs`), used as `InodeRef = Arc<Mutex<dyn Inode>>`. Most methods have default implementations that return an error, so a filesystem only writes what it supports. `File` is an open file with an offset, and `FileTable` maps fds to files, but no process has one yet. `MountNamespace` holds the root and the mounts, and `walk_path` resolves paths.
 
-### Memory Safety
+The root is an initramfs built in code (`initramfs.rs`): `/init`, `/hello.txt`, `/etc/hostname`, `/bin/sh` (a text file), `/bin/test_exec` (a hand-made ELF that prints `EXEC OK`) and an empty `/dev`. When a disk answers, `fs::vfs::init` links a `BlockDeviceInode` for it as `/dev/hda`; reads and writes on it go to the ATA driver in whole sectors. tmpfs (`tmpfs.rs`) is a writable in-memory filesystem; the tests use it, but nothing mounts it at boot.
 
-Rust's safety features are used where possible, but unsafe blocks are necessary for:
+The live namespace is `kernel_instance::kernel().mount_ns()`. `kernel()` hands out a `&'static mut` to a global, so don't keep two of those borrows alive at once.
 
-- Hardware access (memory-mapped I/O)
-- Context switching assembly
-- Raw pointer manipulation
-- Inline assembly
+## Drivers
 
-Every unsafe block must be documented with `// SAFETY:` comments explaining the invariants.
+- Serial (`drivers/serial.rs`): COM1 at 115200 8N1, polled. `write_string` and `write_hex` work from the first lines of `kernel_main`.
+- VGA (`drivers/vga.rs`): 80x25 text mode at 0xb8000 with a software cursor and scrolling.
+- ATA (`drivers/ata.rs`): PIO with polling (nIEN set), only the primary master, LBA28 commands. One request can't go past 256 sectors or beyond the first 128 GiB.
+- Keyboard: the IRQ 1 handler in `arch/x86/interrupts.rs` decodes scancode set 1 with the `pc-keyboard` crate and echoes characters to VGA.
 
-### Concurrency
+## Known gaps and bugs
 
-The kernel uses spin locks for synchronization:
-
-```rust
-use spin::Mutex;
-
-static GLOBAL_DATA: Mutex<GlobalData> = Mutex::new(GlobalData::default());
-```
-
----
-
-## Testing Guide
-
-### Test Framework
-
-The kernel has a comprehensive built-in test framework that runs in QEMU:
-
-```bash
-# Run all tests
-make run-tests
-
-# Tests output to serial port
-# Look for "=== Running kernel tests ===" and individual test results
-```
-
-### Test Structure
-
-Tests are organized by subsystem in `src/implementation/kernel/tests/`:
-
-#### Core System Tests
-- **test_allocator.rs** - Heap allocator tests (Vec, Box, String allocation)
-- **test_panic.rs** - Panic handler tests and serial output verification
-- **test_pmm.rs** - Physical Memory Manager tests (allocation, stress testing)
-- **test_vmm.rs** - Virtual Memory Manager tests (page fault handling)
-- **test_syscall.rs** - System call infrastructure tests
-- **test_tss.rs** - Task State Segment and GDT tests
-
-#### VFS Tests (Comprehensive)
-- **test_vfs.rs** - Core VFS functionality (inode operations, file operations, mount namespace)
-- **test_initramfs.rs** - Initramfs filesystem tests (embedded filesystem)
-- **test_tmpfs.rs** - Tmpfs filesystem tests (in-memory filesystem)
-
-#### Task Management Tests (Currently Disabled)
-- **test_task.rs** - Task creation, scheduler, and context switching tests
-
-**Note:** Task tests are currently commented out due to context switch issues that cause kernel corruption.
-
-### Running Tests
-
-#### Standard Test Execution
-```bash
-make run-tests
-```
-
-This command:
-1. Builds the kernel with test support
-2. Runs QEMU with serial output enabled
-3. Executes all test modules in sequence
-4. Provides detailed output for each test category
-
-#### Test Output Format
-Tests provide structured output:
-```
-=== Running kernel tests ===
-
-=== Allocator Tests ===
-vec: OK
-box: OK
-string: OK
-mixed: OK
-=== Allocator: OK ===
-
-=== PMM Tests ===
-PMM initialized: OK
-Allocate single page: OK
-Allocate multiple pages: OK
-Stress test: OK
-=== PMM: OK ===
-
-=== Tests completed ===
-```
-
-### Writing Tests
-
-#### Test Function Structure
-Tests follow a consistent pattern in the test files:
-
-```rust
-use crate::drivers::serial;
-
-pub fn test_example() {
-    // Test implementation
-    let result = perform_operation();
-    
-    // Output result
-    serial::write_string(if result { "example: OK\n" } else { "example: FAIL\n" });
-}
-```
-
-#### Test Categories
-1. **Allocation Tests** - Test heap allocator functionality
-2. **Memory Tests** - Test PMM and VMM behavior
-3. **VFS Tests** - Test file system operations
-4. **System Tests** - Test kernel infrastructure
-5. **Error Tests** - Test error handling and edge cases
-
-#### Adding New Tests
-1. Create test function in appropriate test file
-2. Use serial output for test results
-3. Follow existing naming conventions
-4. Test both success and failure cases
-
-### Current Testing Limitations
-
-#### Known Issues
-1. **Test Reset Issue** - Tests currently cause kernel reset after completion (investigated but not fully resolved)
-2. **Context Switch Issues** - Task tests are disabled due to stack corruption during context switching
-3. **Memory Leak Concerns** - Test allocations may leak memory, affecting subsequent tests
-
-#### Workarounds
-- Tests are currently run after interrupt initialization to avoid reset issues
-- Task tests remain commented out until context switch stability is achieved
-- Consider running tests in isolated contexts for better isolation
-
-### Test Debugging
-
-#### Serial Output
-All test output goes to the serial port. Use QEMU with serial output for debugging:
-```bash
-qemu-system-x86_64 -cdrom dist/x86_64/kernel.iso -serial stdio
-```
-
-#### Common Debugging Techniques
-1. **Check individual test results** - Look for specific "FAIL" messages
-2. **Verify test order** - Some tests may depend on previous test state
-3. **Monitor memory usage** - Watch for memory leaks or corruption
-4. **Check panic messages** - Use custom panic handler for detailed error information
-
-### Best Practices for Testing
-
-1. **Test Both Success and Failure Cases**
-```rust
-pub fn test_success_case() {
-    let result = operation();
-    assert!(result);
-    serial::write_string("success: OK\n");
-}
-
-pub fn test_failure_case() {
-    match operation() {
-        Err(expected_error) => serial::write_string("failure: OK\n"),
-        _ => serial::write_string("failure: FAIL\n"),
-    }
-}
-```
-
-2. **Use Descriptive Test Names**
-```rust
-pub fn test_pmm_allocate_single_page() {
-    // Test implementation
-}
-
-pub fn test_vfs_inode_read_write() {
-    // Test implementation
-}
-```
-
-3. **Clean Up Resources**
-```rust
-pub fn test_with_cleanup() {
-    let resource = allocate_resource();
-    // Test implementation
-    cleanup_resource(resource);
-    serial::write_string("cleanup: OK\n");
-}
-```
-
-4. **Test Edge Cases**
-```rust
-pub fn test_edge_cases() {
-    // Test minimum valid input
-    // Test maximum valid input
-    // Test empty input
-    // Test invalid input
-    serial::write_string("edge_cases: OK\n");
-}
-```
-
-### Test Coverage Goals
-
-Current test coverage includes:
-- ✅ Heap allocator functionality
-- ✅ Physical memory management
-- ✅ Virtual memory management (basic)
-- ✅ System call infrastructure
-- ✅ TSS and GDT initialization
-- ✅ VFS core functionality
-- ✅ Initramfs filesystem
-- ✅ Tmpfs filesystem
-- ❌ Task management (disabled due to context switch issues)
-
-### Future Test Improvements
-
-1. **Enable Task Tests** - Once context switch is stable
-2. **Add Integration Tests** - Test multiple subsystems together
-3. **Improve Test Isolation** - Prevent test interference
-4. **Add Performance Tests** - Measure system performance
-5. **Add Security Tests** - Test for vulnerabilities and edge cases
-
----
-
-## Feature Addition
-
-### Planning
-
-Before starting, consider:
-
-- **What problem does this feature solve?**
-- **Is it aligned with project goals?**
-- **What are the performance implications?**
-- **Does it introduce security risks?**
-- **How complex is the implementation?**
-
-### Implementation Steps
-
-#### 1. Choose the Right Location
-
-- **New module** - If it's a standalone feature
-- **Existing module** - If it's an extension
-- **Architecture-specific** - If it's CPU-dependent
-- **Driver** - If it's hardware-related
-
-#### 2. Create Module Structure
-
-```bash
-# Create module directory
-mkdir -p src/implementation/kernel/new_feature
-
-# Create main module file
-touch src/implementation/kernel/new_feature/mod.rs
-
-# Create implementation files
-touch src/implementation/kernel/new_feature/lib.rs
-```
-
-#### 3. Implement Core Functionality
-
-```rust
-// src/implementation/kernel/new_feature/lib.rs
-
-use crate::error::{KernelError, KernelResult};
-
-/// Main feature struct
-pub struct NewFeature {
-    // Internal state
-}
-
-impl NewFeature {
-    /// Creates a new instance
-    pub fn new() -> Self {
-        Self {
-            // Initialize state
-        }
-    }
-    
-    /// Main feature operation
-    pub fn perform_operation(&self, input: Input) -> KernelResult<Output> {
-        // Implementation
-        Ok(output)
-    }
-}
-```
-
-#### 4. Add Error Handling
-
-Use unified error handling:
-
-```rust
-use crate::error::KernelError;
-
-impl NewFeature {
-    pub fn perform_operation(&self, input: Input) -> KernelResult<Output> {
-        if input.is_invalid() {
-            return Err(KernelError::InvalidArgument);
-        }
-        
-        // Operation that might fail
-        let result = some_operation()?;
-        
-        Ok(result)
-    }
-}
-```
-
-#### 5. Implement Thread Safety
-
-Use spin locks for thread-safe access:
-
-```rust
-use spin::Mutex;
-
-static FEATURE_INSTANCE: Mutex<Option<NewFeature>> = Mutex::new(None);
-
-pub fn get_instance() -> &'static NewFeature {
-    let mut instance = FEATURE_INSTANCE.lock();
-    if instance.is_none() {
-        *instance = Some(NewFeature::new());
-    }
-    instance.as_ref().unwrap()
-}
-```
-
-#### 6. Add Initialization
-
-```rust
-// src/implementation/kernel/new_feature/init.rs
-
-use crate::error::KernelResult;
-
-pub fn init() -> KernelResult<()> {
-    // Initialize feature
-    let feature = NewFeature::new();
-    
-    // Store in global state if needed
-    let mut kernel = crate::kernel::kernel();
-    kernel.set_new_feature(feature);
-    
-    Ok(())
-}
-```
-
-#### 7. Add Tests
-
-```rust
-// src/implementation/kernel/new_feature/tests.rs
-
-use crate::error::KernelResult;
-
-use super::NewFeature;
-
-#[test_case]
-fn test_new_feature_creation() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    assert!(feature.is_valid());
-    Ok(())
-}
-
-#[test_case]
-fn test_feature_operation() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    let input = Input::valid();
-    let result = feature.perform_operation(input)?;
-    assert_eq!(result, expected_output);
-    Ok(())
-}
-```
-
-#### 8. Add to Main Kernel
-
-```rust
-// src/implementation/kernel/main.rs
-mod new_feature;
-
-// In init_submodules()
-halt_on_err(new_feature::init(), "New feature init failed");
-```
-
-### Common Feature Types
-
-#### 1. New System Call
-
-```rust
-// syscall/numbers.rs
-#[repr(u32)]
-pub enum SyscallNumber {
-    // ... existing calls
-    MySyscall = 60,
-}
-
-// syscall/handler.rs
-pub fn handle_syscall(num: u32, args: &[usize; 6]) -> SyscallResult {
-    match num {
-        // ... existing handlers
-        SyscallNumber::MySyscall as u32 => sys_my_syscall(args),
-        _ => Err(KernelError::InvalidSyscall),
-    }
-}
-```
-
-#### 2. New Filesystem
-
-```rust
-// vfs/myfs.rs
-pub struct MyFsInode {
-    // Internal state
-}
-
-impl Inode for MyFsInode {
-    fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        // Implementation
-        Ok(bytes_read)
-    }
-    
-    // Other trait methods
-}
-```
-
-#### 3. Hardware Driver
-
-```rust
-// drivers/my_device.rs
-pub struct MyDevice {
-    base_addr: usize,
-}
-
-impl MyDevice {
-    pub fn new(base_addr: usize) -> Self {
-        Self { base_addr }
-    }
-    
-    pub fn read(&self, reg: u8) -> u8 {
-        // Memory-mapped I/O
-        unsafe { &*(self.base_addr as *const u8).add(reg as usize) }
-    }
-}
-```
-
----
-
-## API Usage
-
-### Core APIs
-
-#### Kernel State Management
-
-```rust
-use crate::error::KernelResult;
-
-pub fn init_kernel() -> KernelResult<()>;
-pub fn kernel() -> &'static mut Kernel;
-pub fn is_initialized() -> bool;
-```
-
-#### Memory Management
-
-```rust
-// Physical Memory Manager
-pub struct PhysicalMemoryManager;
-pub fn alloc(&mut self) -> KernelResult<PhysicalAddress>;
-pub fn free(&mut self, addr: PhysicalAddress) -> KernelResult<()>;
-
-// Virtual Memory Manager
-pub struct VirtualMemoryManager;
-pub fn map(&mut self, virt: VirtualAddress, phys: PhysicalAddress) -> KernelResult<()>;
-pub fn unmap(&mut self, virt: VirtualAddress) -> KernelResult<()>;
-```
-
-#### Task Management
-
-```rust
-pub struct Task {
-    pub id: TaskId,
-    pub state: TaskState,
-    pub stack: PhysicalAddress,
-    pub entry_point: VirtualAddress,
-    pub name: String,
-}
-
-pub struct Scheduler;
-pub fn spawn(&mut self, func: fn(), name: &str) -> KernelResult<TaskId>;
-pub fn run(&mut self) -> !;
-pub fn yield_task(&mut self);
-```
-
-#### VFS APIs
-
-```rust
-pub trait Inode {
-    fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize>;
-    fn write(&self, offset: u64, buffer: &[u8]) -> KernelResult<usize>;
-    fn read_dir(&self, offset: u64) -> KernelResult<Option<DirEntry>>;
-    fn create(&self, name: &str, mode: FileMode) -> KernelResult<InodeId>;
-    fn remove(&self, name: &str) -> KernelResult<()>;
-    fn get_attr(&self) -> KernelResult<FileAttr>;
-    fn set_attr(&self, attr: &FileAttr) -> KernelResult<()>;
-}
-
-pub struct File {
-    pub fn read(&mut self, buffer: &mut [u8]) -> KernelResult<usize>;
-    pub fn write(&mut self, buffer: &[u8]) -> KernelResult<usize>;
-    pub fn seek(&mut self, pos: u64) -> KernelResult<()>;
-    pub fn close(&mut self) -> KernelResult<()>;
-    pub fn get_attr(&self) -> KernelResult<FileAttr>;
-}
-
-pub struct MountNamespace;
-pub fn mount(&mut self, source: &str, target: &str, fstype: &str, flags: u32) -> KernelResult<()>;
-pub fn unmount(&mut self, target: &str, flags: u32) -> KernelResult<()>;
-```
-
-#### System Call APIs
-
-```rust
-#[repr(u32)]
-pub enum SyscallNumber {
-    Exit = 1,
-    Write = 4,
-    Read = 3,
-    Open = 5,
-    Close = 6,
-    GetPid = 20,
-    GetPpid = 39,
-    Fork = 57,
-    Execve = 59,
-    GetUid = 24,
-    GetGid = 47,
-    SetUid = 23,
-    SetGid = 46,
-}
-
-pub fn handle_syscall(num: u32, args: &[usize; 6]) -> SyscallResult;
-```
-
-### Error Handling
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KernelError {
-    // Memory errors
-    OutOfMemory,
-    InvalidAddress,
-    PageFault,
-    
-    // VFS errors
-    NotFound,
-    PermissionDenied,
-    Exists,
-    
-    // Task errors
-    TaskNotFound,
-    TaskAlreadyRunning,
-    InvalidTaskState,
-    
-    // System call errors
-    InvalidSyscall,
-    SyscallNotImplemented,
-    InvalidArgument,
-    
-    // Initialization errors
-    InitFailed(&'static str),
-    DriverFailed(&'static str),
-    
-    // Architecture errors
-    TssInitFailed,
-    GdtInitFailed,
-    IdtInitFailed,
-    
-    // Generic errors
-    NotImplemented,
-    InvalidState,
-    Unknown,
-}
-
-pub type KernelResult<T> = Result<T, KernelError>;
-```
-
----
-
-## Best Practices
-
-### Code Style
-
-- **Naming**: `snake_case` for functions, `PascalCase` for types
-- **Error handling**: Always use `Result<T, KernelError>` for high-level kernel calls
-- **Documentation**: Add doc comments for all public APIs
-- **Safety**: Document all unsafe blocks with `// SAFETY:` comments
-- **Testing**: Write tests for all new functionality
-
-### Memory Safety
-
-- Use safe abstractions where possible
-- Isolate unsafe code with proper documentation
-- Validate all inputs before use
-- Use appropriate lifetimes for references
-
-### Error Handling
-
-- Never ignore `KernelResult`
-- Provide meaningful error messages
-- Use error propagation with `?` operator
-- Handle all possible error cases
-
-### Performance
-
-- Avoid unnecessary allocations in hot paths
-- Use appropriate data structures
-- Consider cache alignment
-- Minimize locking where possible
-
----
-
-## Known Issues
-
-### Critical Issues
-1. **Test Reset Issue** - Tests cause kernel reset after completion
-2. **Context Switch Issues** - Task tests disabled due to stack corruption
-3. **Bump Allocator Only** - Cannot free memory (needs slab allocator)
-4. **VMM Stub** - Page fault handler halts instead of handling faults
-
-### Build Issues
-- 116 build warnings (unused imports, dead code, memory safety issues)
-
-### Memory Issues
-- Memory leaks in test code
-- No memory deallocation
-- Limited virtual memory support
-
----
-
-## Next Steps
-
-### High Priority
-1. **Fix Test Reset Issue** - Investigate and resolve test-induced kernel resets
-2. **Replace Bump Allocator** - Implement slab allocator for memory deallocation
-3. **Fix VMM** - Implement proper page fault handling
-4. **Enable Task Tests** - Fix context switch issues to re-enable task tests
-
-### Medium Priority
-1. **Complete System Calls** - Implement remaining syscall stubs
-2. **Add Process Isolation** - Implement per-process page tables
-3. **Improve Error Handling** - Add more specific error types
-4. **Enhance Documentation** - Add more detailed API documentation
-
-### Low Priority
-1. **Add Performance Monitoring** - Implement system performance metrics
-2. **Enhance Debugging** - Add more debugging tools and capabilities
-3. **Improve Build System** - Clean up build warnings and improve build times
-4. **Add More Tests** - Increase test coverage for edge cases
-
----
-
-## External Resources
-
-- [Rust Language Book](https://doc.rust-lang.org/book/) - Rust programming language
-- [x86_64 Crate Documentation](https://docs.rs/x86_64/) - x86_64 CPU abstractions
-- [Writing an OS in Rust](https://os.phil-opp.com/) - Excellent OS development tutorial
-- [Linux Kernel Documentation](https://www.kernel.org/doc/) - Reference for Linux architecture
-
----
-
-**Last Updated:** March 2026
-**Documentation Version:** 1.0
-
-This documentation provides a comprehensive overview of the rust-kernel codebase as of the current development state. For the most up-to-date information, refer to the source code and recent commit messages.
+- Nothing frees a process's memory: `remove_task` drops the task, but its kernel stack, page tables and user pages leak.
+- Syscalls trust user pointers. `write`, `execve` and `wait4` read or write through whatever address they get.
+- `fork` panics the kernel if copying the address space runs out of memory.
+- `copy_address_space` copies 4 KiB per leaf entry, so a user 2 MiB page would be truncated (none exist yet).
+- The heap can't free small allocations, and large allocations ignore alignment above 4 KiB.
+- `test_vmm` writes to a mapped address and never triggers a fault, and `test_id_allocator_max` always passes.
+- The `Kernel` struct's scheduler only runs the idle loop at the end of boot; its idle task is never scheduled.
+- `tss::set_kernel_stack` writes through a shared reference. That works with one CPU, but SMP needs a per-CPU TSS.

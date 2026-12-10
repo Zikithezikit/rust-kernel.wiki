@@ -1,590 +1,149 @@
-# API Usage Guide
+# API usage
 
-This guide provides detailed documentation for the kernel's public APIs. It covers the main modules, their interfaces, and how to use them correctly.
+The in-kernel APIs you will reach for most often. Signatures are copied from the code; when in doubt, the code wins. Module paths are relative to the crate root (`src/kernel/main.rs`).
 
-## Table of Contents
-
-1. [Core APIs](#core-apis)
-2. [Memory Management APIs](#memory-management-apis)
-3. [Task Management APIs](#task-management-apis)
-4. [VFS APIs](#vfs-apis)
-5. [System Call APIs](#system-call-apis)
-6. [Error Handling APIs](#error-handling-apis)
-7. [Common Patterns](#common-patterns)
-
----
-
-## Core APIs
-
-### Kernel State Management
-
-#### `kernel::init_kernel()`
-
-Initializes the global kernel instance.
+## Output
 
 ```rust
-use crate::error::KernelResult;
+use crate::drivers::serial;
 
-pub fn init_kernel() -> KernelResult<()>
+serial::write_string("pmm: ready\n");
+serial::write_hex(addr as u64);               // lowercase hex, no 0x prefix
+serial::write_string(&alloc::format!("free pages: {}\n", n));
 ```
 
-**Usage:**
+Serial is the log, the test channel and what `make run-tests` reads. There is no `println!`. VGA (`drivers::vga`) has `println(&str)`, `print_string(&str)`, `println_with_color(&str, fg, bg)` and `clear_screen()` for what should show up on screen.
+
+`format!` needs the heap, so use plain `write_string` in code that runs before `memory::init::init_memory` or while the heap may be broken.
+
+## Errors
+
 ```rust
-if let Err(e) = init_kernel() {
-    panic!("Failed to initialize kernel: {}", e);
+use crate::include::error::{KernelError, KernelResult};
+
+fn load(path: &str) -> KernelResult<Vec<u8>> {
+    let ns = kernel().mount_ns().ok_or(KernelError::NotImplemented)?;
+    let inode = ns.walk_path(path)?;              // VfsError converts with ?
+    ...
 }
 ```
 
-**Notes:**
-- Must be called once during early boot
-- Panics if called multiple times
-- Initializes scheduler and idle task
+`KernelError` (`include/error.rs`) has plain variants grouped by subsystem (`OutOfMemory`, `NotFound`, `IoError`, `DeviceNotReady`, ...) and a few that carry a `&'static str`: `InitFailed`, `DriverFailed`, `MemoryInitFailed`, `TaskInitFailed`, `DeviceError`. It implements `Display`. The VFS still returns its own `VfsError`, which converts into `KernelError`.
 
-#### `kernel::kernel()`
+Syscall handlers don't return `KernelResult`. They return an `isize`, using `Errno::X.as_isize()` (a negative number) for errors; see [Syscalls](#syscalls).
 
-Returns a mutable reference to the global kernel instance.
+Avoid `unwrap` and `expect` outside tests. A panic halts the whole kernel.
+
+## Physical memory
 
 ```rust
-pub fn kernel() -> &'static mut Kernel
+use crate::mm::pmm::PMM;
+
+let page = PMM.allocate_page().ok_or(KernelError::OutOfMemory)?;   // physical address
+let stack = PMM.allocate_pages(2).ok_or(KernelError::OutOfMemory)?; // contiguous, first fit
+PMM.deallocate_pages(stack, 2);
 ```
 
-**Usage:**
+`PMM` is a global behind its own lock. Addresses are physical, but the first 4 GiB is identity mapped in every address space, so you can use them as pointers directly (`page as *mut u8`). Pages come back with old contents: zero them if it matters. `get_free_pages()` and `get_total_pages()` give the counts.
+
+## Heap
+
+`alloc` works as usual (`Vec`, `Box`, `String`, `Arc`, `BTreeMap`) once `init_memory` has run. Keep in mind what's behind it:
+
+- Allocations of 2 KiB or less are bump allocated and never freed. A loop that keeps allocating small objects will eventually run the 16 MiB heap out.
+- Bigger allocations take whole pages from the PMM and are freed on drop.
+- Alignment above 4 KiB isn't supported.
+
+## Page tables
+
+All in `mm/page_tables.rs`. They work on physical addresses and rely on the identity map.
+
 ```rust
-let kernel = kernel();
-let pmm = kernel.pmm();
-let scheduler = kernel.scheduler_mut();
-```
+use crate::mm::page_tables::{activate, create_process_page_table, map_user_page};
+use x86_64::structures::paging::{Page, PhysFrame};
+use x86_64::{PhysAddr, VirtAddr};
 
-**Safety:**
-- Only safe to call after `init_kernel()`
-- Returns a static mutable reference
-
-#### `kernel::is_initialized()`
-
-Checks if the kernel has been initialized.
-
-```rust
-pub fn is_initialized() -> bool
-```
-
-**Usage:**
-```rust
-if !is_initialized() {
-    init_kernel().expect("Kernel initialization failed");
+let cr3 = create_process_page_table().ok_or(KernelError::OutOfMemory)?; // kernel mappings only
+unsafe {
+    activate(cr3);                                   // loads CR3 if it differs
+    map_user_page(                                   // PRESENT | WRITABLE | USER_ACCESSIBLE
+        Page::containing_address(VirtAddr::new(0x1_0000_0000)),
+        PhysFrame::containing_address(PhysAddr::new(phys as u64)),
+    )
+    .map_err(|_| KernelError::OutOfMemory)?;
 }
 ```
 
----
+- `map_page(page, frame, flags)` and `map_user_page(page, frame)` map into whatever CR3 is active, allocating intermediate tables from the PMM. They return `Err(&'static str)` if the page is already mapped or a table can't be allocated.
+- User pages must be at 4 GiB or above. The range below is covered by the shared 2 MiB identity map, and mapping a 4 KiB page there fails.
+- `copy_address_space(cr3) -> Option<PhysAddr>` is fork's deep copy.
+- If you switch CR3 for a task, also set `task.cr3`, or the next context switch will switch back.
 
-## Memory Management APIs
-
-### Physical Memory Manager (PMM)
-
-#### `pmm::PhysicalMemoryManager`
-
-Manages physical page allocation.
+## Tasks and the scheduler
 
 ```rust
-pub struct PhysicalMemoryManager {
-    // Internal state
+use crate::kernel::scheduler::SCHEDULER;
+
+fn worker() {
+    serial::write_string("worker running\n");
+    loop { x86_64::instructions::hlt(); }   // must never return
 }
 
-impl PhysicalMemoryManager {
-    pub fn new() -> Self;
-    
-    /// Allocates a physical page
-    pub fn alloc(&mut self) -> KernelResult<PhysicalAddress>;
-    
-    /// Frees a physical page
-    pub fn free(&mut self, addr: PhysicalAddress) -> KernelResult<()>
-    
-    /// Gets available memory statistics
-    pub fn stats(&self) -> MemoryStats;
-}
+SCHEDULER.spawn(worker, "worker");          // Option<Arc<Mutex<Task>>>
 ```
 
-**Usage:**
-```rust
-let pmm = kernel().pmm_mut();
-let page = pmm.alloc()?;
-// Use page
-pmm.free(page)?;
-```
+`spawn` allocates a PID and an 8 KiB kernel stack and queues the task; it starts on a later timer tick. The entry function must never return, because there is no return address under it. A kernel task runs in the address space that was active when it was spawned.
 
-#### `memory::init::init_memory()`
+Other calls you may need:
 
-Initializes the memory subsystem.
+- `SCHEDULER.current_task()`: the running task, or `None` before the scheduler starts.
+- `SCHEDULER.get_task(id)` and `SCHEDULER.get_children(pid)`.
+- `SCHEDULER.reschedule()`: yield now. A running task goes back on the queue; a zombie doesn't.
+- `SCHEDULER.remove_task(id)`: forget a task and free its PID. Its memory is not freed.
+
+Locking rules:
+
+- `Task` is behind a `spin::Mutex`. Don't hold a task's lock across `reschedule()` or a context switch.
+- The timer IRQ takes the scheduler's locks. Code outside the IRQ that changes the run queue or `current` does it inside `x86_64::instructions::interrupts::without_interrupts`, as `scheduler.rs` does.
+- spin locks don't re-enter: locking the same mutex twice on one path deadlocks without any message.
+
+## VFS
 
 ```rust
-pub fn init_memory(multiboot_info: usize, allocator: &PmmAllocator) -> KernelResult<()>
+use crate::kernel_instance::kernel;
+
+let ns = kernel().mount_ns().ok_or(KernelError::NotImplemented)?;
+let inode = ns.walk_path("/etc/hostname")?;          // InodeRef = Arc<Mutex<dyn Inode>>
+let inode = inode.lock();
+let mut buf = alloc::vec![0u8; inode.stat().st_size as usize];
+let n = inode.read(0, &mut buf)?;
 ```
 
-**Usage:**
-```rust
-memory::init::init_memory(multiboot_info, &ALLOCATOR)?;
-```
+The `Inode` trait (`fs/vfs/inode.rs`) has `lookup`, `create`, `mkdir`, `unlink`, `rmdir`, `read`, `write`, `readdir`, `truncate`, `link`, `symlink`, `readlink` and the metadata getters. A filesystem overrides what it supports; the defaults return `OperationNotSupported` or `None`.
 
----
-
-### Virtual Memory Manager (VMM)
-
-#### `vmm::VirtualMemoryManager`
-
-Manages virtual memory mappings.
+Creating a file in a writable filesystem:
 
 ```rust
-pub struct VirtualMemoryManager {
-    // Internal state
-}
+use crate::fs::vfs::inode::FilePermissions;
 
-impl VirtualMemoryManager {
-    pub fn new() -> Self;
-    
-    /// Maps a virtual address to physical address
-    pub fn map(&mut self, virt: VirtualAddress, phys: PhysicalAddress) -> KernelResult<()>
-    
-    /// Unmaps a virtual address
-    pub fn unmap(&mut self, virt: VirtualAddress) -> KernelResult<()>
-    
-    /// Handles page faults
-    pub fn handle_page_fault(&mut self, addr: VirtualAddress) -> KernelResult<()>
-}
+let tmp = crate::fs::vfs::tmpfs::create_tmpfs_root();
+let file = tmp.lock().create("notes", FilePermissions::default_file()).ok_or(KernelError::Exists)?;
+file.lock().write(0, b"hello")?;
 ```
 
-**Usage:**
-```rust
-let vmm = kernel().vmm_mut().unwrap();
-vmm.map(virt_addr, phys_addr)?;
-```
+`File` (`fs/vfs/file.rs`) wraps an inode with an offset and `FileFlags` (`read_only()`, `read_write()`, ...), and `FileTable` maps fds to files. Neither is wired to processes yet.
 
----
+`kernel()` returns a `&'static mut Kernel` to a global. Take what you need and let the borrow end; two live borrows alias the same struct.
 
-## Task Management APIs
+## Syscalls
 
-### Task Structure
-
-#### `task::Task`
-
-Represents a task (process/thread).
+From kernel code (for example a test), the `int 0x80` wrappers are in `ipc/syscall/user.rs`:
 
 ```rust
-pub struct Task {
-    pub id: TaskId,
-    pub state: TaskState,
-    pub stack: PhysicalAddress,
-    pub entry_point: VirtualAddress,
-    pub name: String,
-}
+use crate::ipc::syscall::{numbers::SyscallNumber, user::syscall3};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskState {
-    New,
-    Ready,
-    Running,
-    Blocked,
-    Zombie,
-}
+let msg = b"hi\n";
+unsafe { syscall3(SyscallNumber::SysWrite, 1, msg.as_ptr() as usize, msg.len()) };
 ```
 
-**Usage:**
-```rust
-let task = Task {
-    id: TaskId::new(),
-    state: TaskState::Ready,
-    stack: stack_addr,
-    entry_point: entry_addr,
-    name: "my_task".to_string(),
-};
-```
-
-### Scheduler
-
-#### `task::scheduler::Scheduler`
-
-Manages task scheduling.
-
-```rust
-pub struct Scheduler {
-    // Internal state
-}
-
-impl Scheduler {
-    pub fn new() -> Self;
-    
-    /// Initializes the scheduler
-    pub fn init(&mut self);
-    
-    /// Spawns a new task
-    pub fn spawn(&mut self, func: fn(), name: &str) -> KernelResult<TaskId>;
-    
-    /// Runs the scheduler (main loop)
-    pub fn run(&mut self) -> !;
-    
-    /// Yields the current task
-    pub fn yield_task(&mut self);
-    
-    /// Gets current task
-    pub fn current_task(&self) -> Option<&Task>>;
-}
-```
-
-**Usage:**
-```rust
-let scheduler = kernel().scheduler_mut();
-scheduler.spawn(my_function, "my_task")?;
-scheduler.run(); // Never returns
-```
-
-### Task Functions
-
-#### `task::spawn()`
-
-Convenience function to spawn a task.
-
-```rust
-pub fn spawn(func: fn(), name: &str) -> KernelResult<TaskId>
-```
-
-**Usage:**
-```rust
-task::spawn(my_function, "my_task")?;
-```
-
----
-
-## VFS APIs
-
-### Inode Interface
-
-#### `vfs::inode::Inode`
-
-The main interface for file system objects.
-
-```rust
-pub trait Inode {
-    fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize>;
-    
-    fn write(&self, offset: u64, buffer: &[u8]) -> KernelResult<usize>;
-    
-    fn read_dir(&self, offset: u64) -> KernelResult<Option<DirEntry>>;
-    
-    fn create(&self, name: &str, mode: FileMode) -> KernelResult<InodeId>>;
-    
-    fn remove(&self, name: &str) -> KernelResult<()>
-    
-    fn get_attr(&self) -> KernelResult<FileAttr>>;
-    
-    fn set_attr(&self, attr: &FileAttr) -> KernelResult<()>
-}
-```
-
-**Usage:**
-```rust
-let inode = get_inode(path)?;
-let mut buffer = [0u8; 512];
-inode.read(0, &mut buffer)?;
-```
-
-### File Operations
-
-#### `vfs::file::File`
-
-Represents an open file.
-
-```rust
-pub struct File {
-    inode: InodeId,
-    offset: u64,
-    flags: OpenFlags,
-}
-
-impl File {
-    pub fn read(&mut self, buffer: &mut [u8]) -> KernelResult<usize>;
-    
-    pub fn write(&mut self, buffer: &[u8]) -> KernelResult<usize>;
-    
-    pub fn seek(&mut self, pos: u64) -> KernelResult<()>
-    
-    pub fn close(&mut self) -> KernelResult<()>
-    
-    pub fn get_attr(&self) -> KernelResult<FileAttr>>;
-}
-```
-
-**Usage:**
-```rust
-let mut file = File::open(path, OpenFlags::RDWR)?;
-let mut buffer = [0u8; 1024];
-let bytes_read = file.read(&mut buffer)?;
-```
-
-### Mount Namespace
-
-#### `vfs::mount::MountNamespace`
-
-Manages mount points.
-
-```rust
-pub struct MountNamespace {
-    // Internal state
-}
-
-impl MountNamespace {
-    pub fn new() -> Self;
-    
-    /// Mounts a filesystem
-    pub fn mount(&mut self, source: &str, target: &str, fstype: &str, flags: u32) -> KernelResult<()>
-    
-    /// Unmounts a filesystem
-    pub fn unmount(&mut self, target: &str, flags: u32) -> KernelResult<()>
-    
-    /// Gets mount information
-    pub fn get_mount(&self, path: &str) -> Option<&Mount>>;
-}
-```
-
-**Usage:**
-```rust
-let mut mount_ns = MountNamespace::new();
-mount_ns.mount("tmpfs", "/tmp", "tmpfs", 0)?;
-```
-
----
-
-## System Call APIs
-
-### Syscall Numbers
-
-#### `syscall::numbers::SyscallNumber`
-
-Enum of available system calls.
-
-```rust
-#[repr(u32)]
-pub enum SyscallNumber {
-    Exit = 1,
-    Write = 4,
-    Read = 3,
-    Open = 5,
-    Close = 6,
-    GetPid = 20,
-    GetPpid = 39,
-    Fork = 57,
-    Execve = 59,
-    GetUid = 24,
-    GetGid = 47,
-    SetUid = 23,
-    SetGid = 46,
-}
-```
-
-### Syscall Handler
-
-#### `syscall::handler::handle_syscall()`
-
-Handles system calls from user mode.
-
-```rust
-pub fn handle_syscall(num: u32, args: &[usize; 6]) -> SyscallResult
-```
-
-**Usage:**
-```rust
-// Called from interrupt handler
-let result = handle_syscall(syscall_num, &args);
-```
-
-### Available System Calls
-
-#### `sys_exit()`
-
-Terminates the current task.
-
-```rust
-pub fn sys_exit(status: i32) -> !;
-```
-
-#### `sys_write()`
-
-Writes to a file descriptor.
-
-```rust
-pub fn sys_write(fd: u32, buf: *const u8, count: usize) -> isize;
-```
-
-#### `sys_read()`
-
-Reads from a file descriptor.
-
-```rust
-pub fn sys_read(fd: u32, buf: *mut u8, count: usize) -> isize;
-```
-
-#### `sys_open()`
-
-Opens a file.
-
-```rust
-pub fn sys_open(path: *const u8, flags: u32) -> u32;
-```
-
----
-
-## Error Handling APIs
-
-### KernelError
-
-#### `error::KernelError`
-
-The unified error type for the kernel.
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KernelError {
-    // Memory errors
-    OutOfMemory,
-    InvalidAddress,
-    PageFault,
-    
-    // VFS errors
-    NotFound,
-    PermissionDenied,
-    Exists,
-    
-    // Task errors
-    TaskNotFound,
-    TaskAlreadyRunning,
-    InvalidTaskState,
-    
-    // System call errors
-    InvalidSyscall,
-    SyscallNotImplemented,
-    InvalidArgument,
-    
-    // Initialization errors
-    InitFailed(&'static str),
-    DriverFailed(&'static str),
-    
-    // Architecture errors
-    TssInitFailed,
-    GdtInitFailed,
-    IdtInitFailed,
-    
-    // Generic errors
-    NotImplemented,
-    InvalidState,
-    Unknown,
-}
-```
-
-#### `error::KernelResult<T>`
-
-Result type alias for kernel operations.
-
-```rust
-pub type KernelResult<T> = Result<T, KernelError>;
-```
-
-**Usage:**
-```rust
-fn read_file(path: &str) -> KernelResult<Vec<u8>> {
-    if path.is_empty() {
-        return Err(KernelError::InvalidArgument);
-    }
-    
-    // Implementation
-    Ok(data)
-}
-```
-
----
-
-## Common Patterns
-
-### Error Propagation
-
-Use the `?` operator for error propagation:
-
-```rust
-fn complex_operation() -> KernelResult<()>
-{
-    let pmm = kernel().pmm_mut();
-    let page = pmm.alloc()?;
-    
-    let vmm = kernel().vmm_mut().unwrap();
-    vmm.map(virt_addr, page)?;
-    
-    Ok(())
-}
-```
-
-### Resource Management
-
-Use RAII patterns for resource management:
-
-```rust
-struct FileHandle {
-    file: File,
-}
-
-impl Drop for FileHandle {
-    fn drop(&mut self) {
-        self.file.close().unwrap_or_else(|e| {
-            serial::write_string(&format!("Failed to close file: {}\n", e));
-        });
-    }
-}
-```
-
-### Initialization Patterns
-
-Use the initialization pattern for modules:
-
-```rust
-pub mod my_module {
-    use crate::error::KernelResult;
-    
-    static INIT: spin::Once<KernelResult<()>> = spin::Once::new();
-    
-    pub fn init() -> KernelResult<()>
-    {
-        INIT.call_once(|| {
-            // Initialization code
-            Ok(())
-        })
-    }
-    
-    pub fn is_initialized() -> bool {
-        INIT.is_completed()
-    }
-}
-```
-
-### Thread Safety
-
-Use spin locks for thread-safe access:
-
-```rust
-use spin::Mutex;
-
-static COUNTER: Mutex<u32> = Mutex::new(0);
-
-pub fn increment_counter() {
-    let mut counter = COUNTER.lock();
-    *counter += 1;
-}
-```
-
----
-
-## Best Practices for API Usage
-
-1. **Always handle errors** - Never ignore `KernelResult`
-2. **Use RAII** - Implement `Drop` for resource cleanup
-3. **Document unsafe code** - Use `// SAFETY:` comments
-4. **Prefer safe abstractions** - Use safe Rust when possible
-5. **Check initialization** - Verify modules are initialized before use
-6. **Use appropriate lifetimes** - Avoid unnecessary static references
-7. **Validate inputs** - Never trust external data
-
-This API guide covers the most commonly used interfaces. For more detailed documentation, refer to the source code comments and module documentation.
+User-mode test programs are raw machine code and put the number in eax and the arguments in rdi, rsi and rdx themselves. The table of calls, and what each one really does, is in [Codebase Documentation](Codebase_Documentation.md#syscalls). Adding one is in [Feature Addition](Feature_Addition.md#adding-a-syscall).

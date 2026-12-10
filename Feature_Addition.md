@@ -1,548 +1,90 @@
-# Feature Addition Guide
+# Feature addition
 
-This guide provides a comprehensive walkthrough for adding new features to the rust-kernel project. It covers the entire development process from planning to testing.
+Recipes for the changes that come up most. Each one ends with the same check: `cargo fmt`, `cargo clippy` with no warnings, and `make run-tests` passing.
 
-## Table of Contents
+## Before you start
 
-1. [Planning](#planning)
-2. [Implementation](#implementation)
-3. [Testing](#testing)
-4. [Documentation](#documentation)
-5. [Code Review](#code-review)
-6. [Common Feature Types](#common-feature-types)
+Find where Linux keeps the equivalent and put it in the matching directory (`kernel/`, `mm/`, `fs/`, `drivers/`, `arch/x86/`, `ipc/`). New files need a `pub mod` line in their parent `mod.rs`.
 
----
+Check which global the surrounding code uses. The PMM, scheduler and PID allocator are module globals (`mm::pmm::PMM`, `kernel::scheduler::SCHEDULER`, `kernel::id_allocator::TASK_ID_ALLOCATOR`); the mount namespace lives on `kernel_instance::kernel()`.
 
-## Planning
+Magic numbers that more than one module needs go in `include/consts.rs`. Hardware register maps can stay next to their driver, like the ATA ones in `drivers/block.rs`.
 
-### 1. Understand the Scope
+## Adding a syscall
 
-Before starting, consider:
+1. Pick a number and add a variant to `SyscallNumber` in `ipc/syscall/numbers.rs`, along with its `Display` name and its arm in `from_u32`. Several are listed already without an implementation (`clone`, `brk`, `mmap`, ...), so check there first.
+2. Write the handler with the `SyscallFn` signature. Small ones go in `ipc/syscall/handler.rs`; process-related ones get their own file under `kernel/`, like `exit.rs` and `wait.rs`.
 
-- **What problem does this feature solve?**
-- **Is it aligned with project goals?**
-- **What are the performance implications?**
-- **Does it introduce security risks?**
-- **How complex is the implementation?**
+   ```rust
+   pub fn sys_getticks(
+       _regs: &mut PtRegs,
+       _arg1: usize, _arg2: usize, _arg3: usize,
+       _arg4: usize, _arg5: usize, _arg6: usize,
+   ) -> SyscallResult {
+       get_ticks() as SyscallResult
+   }
+   ```
 
-### 2. Check Existing Code
+   Arguments arrive in the order rdi, rsi, rdx, r10, r8, r9. Return a value, or `Errno::X.as_isize()` for an error. `regs` is the user's saved frame; change it only to redirect the return to user mode, the way `execve` does.
+3. Register it in `SYSCALL_TABLE` in `handler.rs`.
+4. Pointers from user space are not checked anywhere yet. If your syscall reads or writes through one, add a `TODO` like the ones in `execve` and `wait4`, or check that the address is at or above 4 GiB and mapped.
+5. Test it from user mode (see the next section) or, for simple ones, from a kernel test with the `syscallN` wrappers in `ipc/syscall/user.rs`.
 
-Look for similar implementations:
+## Adding a test
 
-```bash
-# Search for related code
-grep -r "similar_feature" src/
+### A kernel test
 
-# Check if similar functionality exists
-rg "pattern" src/
-```
+1. Add a function to the matching file in `src/kernel/tests/`, or a new file with a `pub mod` line in `tests/mod.rs`.
+2. Print exactly one result line in the form `name: OK` or `name: FAIL`. `tests/run.sh` fails the run on any line that contains `FAIL`.
 
-### 3. Design the API
+   ```rust
+   pub fn test_free_pages_return() {
+       let before = PMM.get_free_pages();
+       if let Some(page) = PMM.allocate_page() {
+           PMM.deallocate_page(page);
+       }
+       let ok = PMM.get_free_pages() == before;
+       serial::write_string(if ok { "free_pages_return: OK\n" } else { "free_pages_return: FAIL\n" });
+   }
+   ```
+3. Call it from `run_tests()` in `tests/mod.rs`, in the block for its subsystem.
 
-Plan your public interfaces:
+Tests run in order in one kernel, so leave things as you found them: free what you allocate, and don't leave tasks queued. The scheduler tests don't clean up after themselves, which is why `run_tests()` calls `SCHEDULER.reset()` before spawning the user-mode tests.
 
-- **Function signatures** - What parameters and return types?
-- **Error handling** - What can go wrong?
-- **Thread safety** - Does it need synchronization?
-- **Resource management** - How are resources cleaned up?
+### A user-mode test
 
-### 4. Choose the Right Location
+These exercise syscalls from ring 3. `test_fork.rs`, `test_exec.rs` and `test_wait.rs` are the models. A user-mode test:
 
-Decide where to place your code:
+1. Runs as a task: add a wrapper like `test_wait_user_task` in `tests/mod.rs` and `SCHEDULER.spawn` it after the `SCHEDULER.reset()` at the end of `run_tests()`.
+2. Builds an address space with `create_process_page_table`, activates it and maps a code page and a stack page at 4 GiB or above with `map_user_page`.
+3. Copies in hand-assembled x86_64 machine code. Absolute addresses (strings, buffers) are `movabs` immediates, patched with the real virtual address before the copy. Check the bytes with `ndisasm -b 64` before you trust them.
+4. Sets `task.cr3` and the TSS kernel stack for the current task, disables interrupts and calls `jump_to_user_mode(entry, stack_top)`.
+5. Prints a marker line with the `write` syscall when it passes. Add that line to `EXPECTED_LINES` in `tests/run.sh`, so a test that never gets that far fails the run instead of passing quietly.
 
-- **New module** - If it's a standalone feature
-- **Existing module** - If it's an extension
-- **Architecture-specific** - If it's CPU-dependent
-- **Driver** - If it's hardware-related
+User programs can't return; end them with a loop (`jmp $`) or `exit`.
 
----
+## Adding a filesystem
 
-## Implementation
+1. Make an inode type and implement `Inode` (`fs/vfs/inode.rs`) for it. Only the metadata methods are required; everything else defaults to `OperationNotSupported`. `tmpfs.rs` is the smallest complete example of a writable filesystem, `block_dev.rs` of an inode backed by a device.
+2. Hand out the root as `InodeRef` (`Arc<Mutex<dyn Inode>>`), with a `create_*_root()` function like `create_tmpfs_root`.
+3. Attach it in `fs::vfs::init`: `ns.mount(path, device, root)` on `kernel().mount_ns_mut()`, or `link` it into an existing directory the way `/dev/hda` is.
+4. Tests go in `tests/test_vfs.rs`, next to the tmpfs and initramfs ones.
 
-### 1. Create the Module Structure
+## Adding an IRQ handler
 
-#### New Module
+1. Write an `extern "x86-interrupt" fn handler(_frame: InterruptStackFrame)` in `arch/x86/interrupts.rs`.
+2. Register it in `init_idt`: IRQ n on the master PIC is `idt[IRQ_BASE_MASTER + n]`, on the slave `idt[IRQ_BASE_SLAVE + n - 8]`.
+3. Send the EOI with `pic_end_of_interrupt(n)` on every path through the handler, or that IRQ line stops firing.
+4. Keep it short and don't take locks that non-IRQ code holds with interrupts on. The keyboard handler is a small example.
 
-```bash
-# Create module directory
-mkdir -p src/implementation/kernel/new_feature
+The PIC is initialized with every line unmasked, so an IRQ with no handler ends up in the segment-not-present handler.
 
-# Create main module file
-touch src/implementation/kernel/new_feature/mod.rs
+## Adding a driver
 
-# Create implementation files
-touch src/implementation/kernel/new_feature/lib.rs
-```
+Put it in `drivers/`, with its init called from `kernel_main` in `main.rs` at the point where what it needs exists: after memory if it allocates, after arch if it needs interrupts. Return a `KernelResult` and decide whether a missing device should stop the boot; `init_ata` logs and carries on. A block device implements `BlockDevice` (`drivers/block.rs`) and can then be exposed through `BlockDeviceInode`.
 
-#### Existing Module
+## When you're done
 
-Add to existing module structure:
-
-```rust
-// src/implementation/kernel/new_feature/mod.rs
-pub mod lib;
-pub mod utils;
-```
-
-### 2. Implement Core Functionality
-
-#### Basic Structure
-
-```rust
-// src/implementation/kernel/new_feature/lib.rs
-
-//! New feature implementation
-
-use crate::error::{KernelError, KernelResult};
-
-/// Main feature struct
-pub struct NewFeature {
-    // Internal state
-}
-
-impl NewFeature {
-    /// Creates a new instance
-    pub fn new() -> Self {
-        Self {
-            // Initialize state
-        }
-    }
-    
-    /// Main feature operation
-    pub fn perform_operation(&self, input: Input) -> KernelResult<Output> {
-        // Implementation
-        Ok(output)
-    }
-}
-
-/// Error type for this feature
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewFeatureError {
-    InvalidInput,
-    OperationFailed,
-    ResourceUnavailable,
-}
-
-impl From<NewFeatureError> for KernelError {
-    fn from(err: NewFeatureError) -> Self {
-        match err {
-            NewFeatureError::InvalidInput => KernelError::InvalidArgument,
-            NewFeatureError::OperationFailed => KernelError::Unknown,
-            NewFeatureError::ResourceUnavailable => KernelError::OutOfMemory,
-        }
-    }
-}
-```
-
-### 3. Add Error Handling
-
-#### Unified Error Handling
-
-```rust
-use crate::error::KernelError;
-
-impl NewFeature {
-    pub fn perform_operation(&self, input: Input) -> KernelResult<Output> {
-        if input.is_invalid() {
-            return Err(KernelError::InvalidArgument);
-        }
-        
-        // Operation that might fail
-        let result = some_operation()?;
-        
-        Ok(result)
-    }
-}
-```
-
-#### Custom Error Types
-
-If needed, create custom error types that map to `KernelError`:
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewFeatureError {
-    InvalidInput,
-    OperationFailed,
-}
-
-impl From<NewFeatureError> for KernelError {
-    fn from(err: NewFeatureError) -> Self {
-        match err {
-            NewFeatureError::InvalidInput => KernelError::InvalidArgument,
-            NewFeatureError::OperationFailed => KernelError::Unknown,
-        }
-    }
-}
-```
-
-### 4. Implement Thread Safety
-
-#### Using Spin Locks
-
-```rust
-use spin::Mutex;
-
-static FEATURE_INSTANCE: Mutex<Option<NewFeature>> = Mutex::new(None);
-
-pub fn get_instance() -> &'static NewFeature {
-    let mut instance = FEATURE_INSTANCE.lock();
-    if instance.is_none() {
-        *instance = Some(NewFeature::new());
-    }
-    instance.as_ref().unwrap()
-}
-```
-
-#### Using Once
-
-For one-time initialization:
-
-```rust
-use spin::Once;
-
-static INIT: Once<KernelResult<NewFeature>> = Once::new();
-
-pub fn get_instance() -> KernelResult<&'static NewFeature> {
-    INIT.call_once(|| {
-        Ok(NewFeature::new())
-    })
-}
-```
-
-### 5. Add Initialization
-
-#### Module Initialization
-
-```rust
-// src/implementation/kernel/new_feature/init.rs
-
-use crate::error::KernelResult;
-
-pub fn init() -> KernelResult<()> {
-    // Initialize feature
-    let feature = NewFeature::new();
-    
-    // Store in global state if needed
-    let mut kernel = crate::kernel::kernel();
-    kernel.set_new_feature(feature);
-    
-    Ok(())
-}
-```
-
-#### Integration with Main Kernel
-
-Add to main initialization:
-
-```rust
-// src/implementation/kernel/main.rs
-mod new_feature;
-
-// In init_submodules()
-halt_on_err(new_feature::init(), "New feature init failed");
-```
-
----
-
-## Testing
-
-### 1. Create Test Module
-
-```rust
-// src/implementation/kernel/new_feature/tests.rs
-
-use crate::error::KernelResult;
-
-use super::NewFeature;
-
-#[test_case]
-fn test_new_feature_creation() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    assert!(feature.is_valid());
-    Ok(())
-}
-
-#[test_case]
-fn test_feature_operation() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    let input = Input::valid();
-    let result = feature.perform_operation(input)?;
-    assert_eq!(result, expected_output);
-    Ok(())
-}
-
-#[test_case]
-fn test_error_handling() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    let input = Input::invalid();
-    
-    match feature.perform_operation(input) {
-        Err(KernelError::InvalidArgument) -> Ok(()),
-        _ -> Err(KernelError::Unknown),
-    }
-}
-```
-
-### 2. Add to Test Runner
-
-```rust
-// src/implementation/kernel/tests/mod.rs
-mod new_feature;
-
-pub fn run_tests() -> KernelResult<()> {
-    new_feature::run_tests()?;
-    Ok(())
-}
-```
-
-### 3. Test Edge Cases
-
-Test boundary conditions:
-
-```rust
-#[test_case]
-fn test_edge_cases() -> KernelResult<()> {
-    let feature = NewFeature::new();
-    
-    // Test with minimum valid input
-    let min_input = Input::min();
-    feature.perform_operation(min_input)?;
-    
-    // Test with maximum valid input
-    let max_input = Input::max();
-    feature.perform_operation(max_input)?;
-    
-    // Test with empty input
-    let empty_input = Input::empty();
-    feature.perform_operation(empty_input)?;
-    
-    Ok(())
-}
-```
-
----
-
-## Documentation
-
-### 1. Module Documentation
-
-```rust
-//! New Feature Module
-//!
-//! This module provides functionality for [feature description].
-//! It is used for [use cases] and integrates with [related systems].
-//!
-//! ## Features
-//! - [Feature 1 description]
-//! - [Feature 2 description]
-//! - [Feature 3 description]
-```
-
-### 2. Public API Documentation
-
-```rust
-/// Main feature struct
-///
-/// This struct provides the core functionality for the new feature.
-/// It manages [what it manages] and provides [what it provides].
-///
-/// # Examples
-///
-/// ```
-/// let feature = NewFeature::new();
-/// let result = feature.perform_operation(input);
-/// ```
-pub struct NewFeature {
-    // Fields
-}
-
-impl NewFeature {
-    /// Creates a new instance
-    ///
-    /// # Arguments
-    ///
-    /// * `param` - [parameter description]
-    ///
-    /// # Returns
-    ///
-    /// A new `NewFeature` instance
-    ///
-    /// # Errors
-    ///
-    /// Returns `KernelError::InvalidState` if [condition]
-    pub fn new() -> Self {
-        Self {
-            // Implementation
-        }
-    }
-    
-    /// Performs the main operation
-    ///
-    /// This is the primary function that users will call.
-    /// It [what it does] and returns [what it returns].
-    ///
-    /// # Arguments
-    ///
-    /// * `input` - [input description]
-    ///
-    /// # Returns
-    ///
-    /// The result of the operation
-    ///
-    /// # Errors
-    ///
-    /// Returns `KernelError::InvalidArgument` if [condition]
-    /// Returns `KernelError::OperationFailed` if [condition]
-    pub fn perform_operation(&self, input: Input) -> KernelResult<Output> {
-        // Implementation
-        Ok(output)
-    }
-}
-```
-
-### 3. Inline Documentation
-
-```rust
-// Good: Clear explanation of complex logic
-// SAFETY: We can dereference this pointer because it was allocated by our allocator
-// and we have exclusive access to it during this operation.
-let ptr = unsafe { &mut *allocated_ptr };
-```
-
----
-
-## Code Review
-
-### Before Submitting
-
-1. **Build passes** - `make build` should succeed
-2. **Tests pass** - `make run-tests` should pass
-3. **No warnings** - Fix all compiler warnings
-4. **Documentation complete** - All public APIs documented
-5. **Error handling complete** - All error cases handled
-6. **Thread safety verified** - All shared state protected
-
-### Common Review Issues
-
-#### Memory Safety
-
-- **Unsafe blocks** - Are they necessary and documented?
-- **Pointer usage** - Are raw pointers properly managed?
-- **Lifetime issues** - Are references valid for their entire use?
-
-#### Error Handling
-
-- **Missing error cases** - Are all failure modes handled?
-- **Error propagation** - Are errors properly propagated with `?`?
-- **Error context** - Do errors provide useful debugging information?
-
----
-
-## Common Feature Types
-
-### 1. New System Call
-
-#### Steps
-1. Add syscall number to `syscall/numbers.rs`
-2. Implement handler in `syscall/handler.rs`
-3. Add to syscall dispatch table
-4. Write tests
-
-#### Example
-```rust
-// syscall/numbers.rs
-#[repr(u32)]
-pub enum SyscallNumber {
-    // ... existing calls
-    MySyscall = 60,
-}
-
-// syscall/handler.rs
-pub fn handle_syscall(num: u32, args: &[usize; 6]) -> SyscallResult {
-    match num {
-        // ... existing handlers
-        SyscallNumber::MySyscall as u32 => sys_my_syscall(args),
-        _ -> Err(KernelError::InvalidSyscall),
-    }
-}
-```
-
-### 2. New Filesystem
-
-#### Steps
-1. Create module in `vfs/` directory
-2. Implement `Inode` trait
-3. Add to VFS mount system
-4. Write tests
-
-#### Example
-```rust
-// vfs/myfs.rs
-pub struct MyFsInode {
-    // Internal state
-}
-
-impl Inode for MyFsInode {
-    fn read(&self, offset: u64, buffer: &mut [u8]) -> KernelResult<usize> {
-        // Implementation
-        Ok(bytes_read)
-    }
-    
-    // Other trait methods
-}
-```
-
-### 3. Hardware Driver
-
-#### Steps
-1. Create driver in `drivers/` directory
-2. Implement initialization in `drivers/init.rs`
-3. Add to driver initialization sequence
-4. Write tests
-
-#### Example
-```rust
-// drivers/my_device.rs
-pub struct MyDevice {
-    base_addr: usize,
-}
-
-impl MyDevice {
-    pub fn new(base_addr: usize) -> Self {
-        Self { base_addr }
-    }
-    
-    pub fn read(&self, reg: u8) -> u8 {
-        // Memory-mapped I/O
-        unsafe { &*(self.base_addr as *const u8).add(reg as usize) }
-    }
-}
-```
-
-### 4. New Scheduler Algorithm
-
-#### Steps
-1. Create new scheduler in `task/scheduler/`
-2. Implement scheduling algorithm
-3. Add to scheduler selection
-4. Write tests
-
-#### Example
-```rust
-// task/scheduler/priority.rs
-pub struct PriorityScheduler {
-    // Priority queue implementation
-}
-
-impl Scheduler for PriorityScheduler {
-    fn schedule_next(&mut self) -> Option<TaskId> {
-        // Priority-based scheduling
-        self.queue.pop()
-    }
-    
-    // Other scheduler methods
-}
-```
-
----
+- `cargo fmt` and `cargo clippy` are clean.
+- `make run-tests` passes, and your new test's line shows up in `tests/qemu_output.log`.
+- Update this wiki where you changed how something works: [Codebase Documentation](Codebase_Documentation.md) for behavior, [API Usage](API_Usage.md) for signatures.

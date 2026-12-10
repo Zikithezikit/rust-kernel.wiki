@@ -1,98 +1,41 @@
+# rust-kernel
 
-# Rust Kernel Documentation
+A bare-metal x86_64 kernel in Rust (`no_std`, nightly) that GRUB boots through Multiboot2. The source tree and the API follow Linux where it makes sense: `kernel/`, `mm/`, `fs/`, `ipc/`, `arch/`, `drivers/`, `include/`.
 
-Welcome to the rust-kernel project documentation. This wiki provides comprehensive guides for developers working on this bare-metal x86_64 operating system kernel written in Rust.
+## Pages
 
-## Quick Start
+- [Developer Onboarding](Developer_Onboarding.md): setup, building, running, testing, debugging.
+- [Codebase Documentation](Codebase_Documentation.md): how the kernel works, from boot to syscalls, and what is missing.
+- [API Usage](API_Usage.md): the in-kernel APIs you will call most, with real signatures.
+- [Feature Addition](Feature_Addition.md): how to add a syscall, a test, a filesystem or an IRQ handler.
 
-- [Developer Onboarding](Developer_Onboarding.md) - Get started with development
-- [API Usage](API_Usage.md) - Detailed API documentation
-- [Feature Addition](Feature_Addition.md) - Guide for adding new features
+The [README](https://github.com/Zikithezikit/rust-kernel) has the short version of the build and test commands.
 
-## Development Guides
+## Where things stand
 
-- [Developer Onboarding](Developer_Onboarding.md) - Comprehensive development guide
-- [API Usage](API_Usage.md) - Public API documentation
-- [Feature Addition](Feature_Addition.md) - Step-by-step feature development
-- [Testing Guide](Developer_Onboarding.md#testing) - How to run and write tests
+Working:
 
-## Project Information
+- Boot through GRUB, long mode, a 4 GiB identity map with 2 MiB pages
+- Bitmap physical memory manager fed by the Multiboot2 memory map
+- Kernel heap: a bump allocator for small allocations, whole pages for large ones
+- Per-process page tables, ring 3, `int 0x80` syscalls
+- Round-robin preemptive scheduler with context switching (CR3 and TSS.rsp0 per task)
+- `fork`, `execve` (static ELF64 from the initramfs), `exit`, `wait4`, `write` (to VGA and serial)
+- VFS with initramfs, tmpfs and the ATA disk at `/dev/hda`
+- VGA text mode, COM1 serial, PS/2 keyboard IRQ, PIT at 100 Hz
+- An in-kernel test suite, plus user-mode tests for fork, exec and wait
 
-- [README](https://github.com/Zikithezikit/rust-kernel) - Main project information
+Missing, roughly in the order they will be needed:
 
-## Getting Help
+1. Per-process file descriptor tables, so `open`, `read` and `close` can do real work
+2. Freeing a process's memory on exit (kernel stack, page tables, user pages)
+3. Checking user pointers in syscalls (`copy_from_user`)
+4. Demand paging; today every page fault halts the kernel
+5. A real heap allocator in place of the bump allocator
 
-If you need assistance:
+## Outside reading
 
-1. Check the [Developer Onboarding](Developer_Onboarding.md) guide
-2. Review the [API Usage](API_Usage.md) documentation
-3. Look at existing code examples
-4. Check the [Troubleshooting](Developer_Onboarding.md#troubleshooting) section
-5. Ask questions in the project discussions
-
-## Project Status
-
-#### Current Phase: 2.4 - System Calls
-
-- Context switching
-- Scheduler (round-robin)
-- Timer-based preemption
-- TSS (Task State Segment)
-- System calls (13 implemented)
-- VFS inode interface
-- Initramfs and Tmpfs filesystems
-- Task structures with state management
-- Linux-style ID allocator
-
-Next Priorities:
-1. Fix VMM page fault handling
-2. Replace bump allocator with slab allocator
-3. Complete syscall implementation
-4. Add process isolation
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
----
-
-## Navigation
-
-### Core Development
-- [Developer Onboarding](Developer_Onboarding.md) - Getting started
-- [API Usage](API_Usage.md) - How to use the APIs
-- [Feature Addition](Feature_Addition.md) - Adding new features
-
-### Technical Documentation
-- [Error Handling](Developer_Onboarding.md#error-handling) - Unified error system
-- [Memory Management](Developer_Onboarding.md#memory-management-apis) - Memory APIs
-- [Task Management](Developer_Onboarding.md#task-management-apis) - Process APIs
-- [VFS APIs](Developer_Onboarding.md#vfs-apis) - File system APIs
-
-### Tools and Commands
-- [Build Commands](Developer_Onboarding.md#build-commands) - Available make targets
-- [Testing](Developer_Onboarding.md#testing) - How to run tests
-- [Debugging](Developer_Onboarding.md#debugging) - Debugging techniques
-
-### Project Structure
-- [Code Structure](Developer_Onboarding.md#code-structure) - How the code is organized
-- [Module Responsibilities](Developer_Onboarding.md#module-responsibilities) - What each module does
-- [Key Concepts](Developer_Onboarding.md#key-concepts) - Important architectural concepts
-
----
-
-## Version History
-
-This documentation is for the current development version. For specific version documentation, check the Releases page.
-
-## External Resources
-
-- [Rust Language Book](https://doc.rust-lang.org/book/) - Rust programming language
-- [x86_64 Crate Documentation](https://docs.rs/x86_64/) - x86_64 CPU abstractions
-- [Writing an OS in Rust](https://os.phil-opp.com/) - Excellent OS development tutorial
-- [Linux Kernel Documentation](https://www.kernel.org/doc/) - Reference for Linux architecture
-
----
-
-Last Updated: March 2026
-Documentation Version: 1.0
+- [Writing an OS in Rust](https://os.phil-opp.com/): much of the early setup follows it
+- [x86_64 crate docs](https://docs.rs/x86_64/): page tables, IDT, GDT, port I/O
+- [OSDev wiki](https://wiki.osdev.org/): hardware details (PIC, PIT, ATA PIO, Multiboot2)
+- [Linux kernel docs](https://www.kernel.org/doc/): where the names and structure come from
