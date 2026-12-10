@@ -14,12 +14,11 @@ Welcome to the rust-kernel project documentation. This wiki provides comprehensi
 - [Developer Onboarding](Developer_Onboarding.md) - Comprehensive development guide
 - [API Usage](API_Usage.md) - Public API documentation
 - [Feature Addition](Feature_Addition.md) - Step-by-step feature development
+- [Testing Guide](Developer_Onboarding.md#testing) - How to run and write tests
 
 ## Project Information
 
-- [README](https://github.com/your-org/rust-kernel) - Main project information
-- [CHANGELOG](https://github.com/your-org/rust-kernel/blob/main/CHANGELOG.md) - Version history
-- [CONTRIBUTING](https://github.com/your-org/rust-kernel/blob/main/CONTRIBUTING.md) - Contribution guidelines
+- [README](https://github.com/Zikithezikit/rust-kernel) - Main project information
 
 ## Getting Help
 
